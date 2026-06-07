@@ -20,8 +20,8 @@ jobs:
 
       - name: Run bash scripts
         run: |
-          chmod +x scripts/*.sh || true
-          for f in scripts/*.sh; do
+          chmod +x *.sh || true
+          for f in *.sh; do
             [ -f "$f" ] && bash "$f"
           done
 
