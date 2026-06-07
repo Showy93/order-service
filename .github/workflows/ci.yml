@@ -20,6 +20,13 @@ jobs:
 
       - name: Run bash scripts
         run: |
+          ls -l
+          if [ -d "$OUTPUT_DIR" ]; then
+            echo "Cleaning existing project..."
+            rm -rf "$OUTPUT_DIR"
+          fi
+
+          mkdir -p "$OUTPUT_DIR"
           chmod +x *.sh || true
           for f in *.sh; do
             [ -f "$f" ] && bash "$f"
