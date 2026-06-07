@@ -21,6 +21,7 @@ jobs:
       - name: Run bash scripts
         run: |
           ls -l
+          OUTPUT_DIR="order-service"
           if [ -d "$OUTPUT_DIR" ]; then
             echo "Cleaning existing project..."
             rm -rf "$OUTPUT_DIR"
