@@ -1,40 +1,325 @@
-name: CI
+##############################################################################
+#  ci.yml — Order Service CI Pipeline
+#
+#  Jobs (sequential):
+#    1. generate   – runs the bash scripts to produce the full project tree
+#                    and caches it as an artifact for downstream jobs
+#    2. compile    – mvn compile (all 5 modules)
+#    3. unit-tests – domain unit tests (order-domain, fast, no Docker)
+#    4. arch-tests – ArchUnit architecture rules (order-bootstrap, no Docker)
+#    5. integration-tests – full-stack tests with real PostgreSQL + Kafka
+#                       via TestContainers (Docker-in-Docker on ubuntu runner)
+#
+#  Triggers:
+#    • Every push to main / master / develop
+#    • Every pull request targeting those branches
+#    • Manual trigger (workflow_dispatch)
+#
+#  Requirements in the repo root:
+#    generate.sh  gen_part1.sh  gen_part2.sh  gen_part3.sh  gen_poms.sh
+##############################################################################
+
+name: Order Service CI
 
 on:
   push:
-  workflow_dispatch:
+    branches: [ main, master, develop ]
+  pull_request:
+    branches: [ main, master, develop ]
+  workflow_dispatch:          # allows manual trigger from the GitHub UI
 
+# Cancel any in-progress run on the same branch when a new one starts
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: '21'
+  JAVA_DISTRIBUTION: 'temurin'          # Eclipse Temurin (formerly AdoptOpenJDK)
+  MAVEN_OPTS: >-
+    -Xmx1g
+    -XX:+TieredCompilation
+    -XX:TieredStopAtLevel=1             # faster JVM startup for CI
+  # Generated project ends up in ./order-service relative to repo root
+  PROJECT_DIR: order-service
+
+##############################################################################
+#  JOB 1 — Generate the project from the bash scripts
+##############################################################################
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  generate:
+    name: "1 · Generate project"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Make scripts executable
+        run: chmod +x generate.sh gen_part1.sh gen_part2.sh gen_part3.sh gen_poms.sh
+
+      - name: Run generator (non-interactive)
+        # Pass 'y' to the overwrite prompt and set TARGET explicitly
+        run: |
+          export TARGET="${GITHUB_WORKSPACE}/order-service"
+          # Patch the prompt line so CI doesn't hang waiting for input
+          sed 's/read -rp.*CONFIRM.*/CONFIRM=y/' generate.sh | bash
+        shell: bash
+
+      - name: Verify generated file count
+        run: |
+          JAVA=$(find order-service -name "*.java" | wc -l)
+          POM=$(find order-service  -name "pom.xml" | wc -l)
+          MD=$(find order-service   -name "*.md"   | wc -l)
+          echo "Generated: ${JAVA} .java  |  ${POM} pom.xml  |  ${MD} .md"
+          # Fail fast if something is missing
+          [ "$JAVA" -gt 160 ] || { echo "::error::Too few Java files generated (got $JAVA)"; exit 1; }
+          [ "$POM"  -eq 6   ] || { echo "::error::Expected 6 pom.xml files (got $POM)";      exit 1; }
+
+      # Upload the entire generated project as an artifact so downstream
+      # jobs don't have to re-run the generator.
+      - name: Upload generated project
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-project
+          path: order-service/
+          retention-days: 1             # only needed for this pipeline run
+          if-no-files-found: error
+
+##############################################################################
+#  JOB 2 — Compile all 5 Maven modules
+##############################################################################
+  compile:
+    name: "2 · Compile"
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download generated project
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-project
+          path: order-service/
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 21
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven          # caches ~/.m2/repository between runs
 
-      - name: Run bash scripts
+      - name: Compile (all modules)
+        working-directory: order-service
+        run: mvn compile --no-transfer-progress --batch-mode
+
+      # Cache the compiled target/ directories so unit/arch test jobs
+      # don't need to recompile from scratch.
+      - name: Upload compiled classes
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-classes
+          path: |
+            order-service/order-shared-kernel/target/
+            order-service/order-domain/target/
+            order-service/order-application/target/
+            order-service/order-adapters/target/
+            order-service/order-bootstrap/target/
+          retention-days: 1
+
+##############################################################################
+#  JOB 3 — Domain unit tests  (no Spring context, no Docker, very fast)
+##############################################################################
+  unit-tests:
+    name: "3 · Unit Tests (domain)"
+    needs: compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Download generated project
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-project
+          path: order-service/
+
+      - name: Download compiled classes
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-classes
+          # artifacts unzip into the paths they were uploaded from
+          path: ./
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Run domain unit tests
+        working-directory: order-service
         run: |
-          ls -l
-          OUTPUT_DIR="order-service"
-          if [ -d "$OUTPUT_DIR" ]; then
-            echo "Cleaning existing project..."
-            rm -rf "$OUTPUT_DIR"
-          fi
+          mvn test \
+            --no-transfer-progress \
+            --batch-mode \
+            -pl order-shared-kernel,order-domain \
+            -am
 
-          mkdir -p "$OUTPUT_DIR"
-          chmod +x *.sh || true
-          for f in *.sh; do
-            [ -f "$f" ] && bash "$f"
-          done
+      - name: Publish unit test results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: always()           # publish even on failure so we see what broke
+        with:
+          files: order-service/**/target/surefire-reports/*.xml
+          comment_title: "Unit Test Results"
+          check_name: "Unit Tests"
 
-      - name: Build with Maven
-        run: mvn clean install
+##############################################################################
+#  JOB 4 — ArchUnit architecture tests  (static analysis, no Docker)
+##############################################################################
+  arch-tests:
+    name: "4 · ArchUnit Tests"
+    needs: compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
-      - name: Run tests
-        run: mvn test
+    steps:
+      - name: Download generated project
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-project
+          path: order-service/
+
+      - name: Download compiled classes
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-classes
+          path: ./
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Install upstream modules to local Maven repo
+        working-directory: order-service
+        run: |
+          mvn install \
+            --no-transfer-progress \
+            --batch-mode \
+            -pl order-shared-kernel,order-domain,order-application,order-adapters \
+            -am \
+            -DskipTests
+
+      - name: Run ArchUnit architecture tests
+        working-directory: order-service
+        run: |
+          mvn test \
+            --no-transfer-progress \
+            --batch-mode \
+            -pl order-bootstrap \
+            -Dtest="HexagonalArchTest,DddLayerRulesTest,CqrsArchTest,\
+          BoundedContextIsolationArchTest,DomainEventPublisherIsolationArchTest,\
+          NoDomainSpringAnnotationsArchTest" \
+            -Dsurefire.failIfNoSpecifiedTests=false
+
+      - name: Publish ArchUnit test results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: always()
+        with:
+          files: order-service/order-bootstrap/target/surefire-reports/*.xml
+          comment_title: "ArchUnit Test Results"
+          check_name: "ArchUnit Tests"
+
+##############################################################################
+#  JOB 5 — Integration tests  (TestContainers → real Postgres + Kafka)
+#
+#  GitHub-hosted ubuntu-24.04 runners include Docker out of the box.
+#  TestContainers will pull the images automatically.
+#  TESTCONTAINERS_RYUK_DISABLED=true avoids permission issues on some runners.
+##############################################################################
+  integration-tests:
+    name: "5 · Integration Tests"
+    needs: [ unit-tests, arch-tests ]  # only run after fast tests are green
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+      # Tell TestContainers to reuse containers within the same job
+      TESTCONTAINERS_REUSE_ENABLE: "true"
+
+    steps:
+      - name: Download generated project
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-project
+          path: order-service/
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      # Verify Docker is available (TestContainers requires it)
+      - name: Verify Docker is available
+        run: |
+          docker --version
+          docker info
+          echo "Docker is ready for TestContainers ✓"
+
+      # Pre-pull the images in parallel so the test run itself isn't
+      # delayed by image downloads.
+      - name: Pre-pull Docker images used by TestContainers
+        run: |
+          docker pull postgres:16-alpine &
+          docker pull confluentinc/cp-kafka:7.6.0 &
+          wait
+          echo "Images pre-pulled ✓"
+
+      - name: Install all modules to local Maven repo
+        working-directory: order-service
+        run: |
+          mvn install \
+            --no-transfer-progress \
+            --batch-mode \
+            -pl order-shared-kernel,order-domain,order-application,order-adapters \
+            -am \
+            -DskipTests
+
+      - name: Run integration tests
+        working-directory: order-service
+        run: |
+          mvn test \
+            --no-transfer-progress \
+            --batch-mode \
+            -pl order-bootstrap \
+            -Dtest="OrderPlacementIntegrationTest,\
+          EventStoreWriteIntegrationTest,\
+          OrderFulfillmentSagaIntegrationTest" \
+            -Dsurefire.failIfNoSpecifiedTests=false
+        env:
+          # Give Maven a bit more heap for Spring context startup
+          MAVEN_OPTS: -Xmx1536m
+
+      - name: Publish integration test results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: always()
+        with:
+          files: order-service/order-bootstrap/target/surefire-reports/*.xml
+          comment_title: "Integration Test Results"
+          check_name: "Integration Tests"
+
+      # Upload Surefire reports as a downloadable artifact for debugging failures
+      - name: Upload Surefire reports on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: surefire-reports-integration
+          path: order-service/**/target/surefire-reports/
+          retention-days: 7
